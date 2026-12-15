@@ -3,6 +3,8 @@ package scope
 import (
 	"net"
 	"net/url"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -73,5 +75,44 @@ func TestWildcardCannotTargetAnIP(t *testing.T) {
 	cfg := Config{AllowedHosts: []string{"*.127.0.0.1"}, SeedURLs: []string{"http://127.0.0.1/"}}
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("expected wildcard IP scope to be rejected")
+	}
+}
+
+func TestLoadRejectsUnknownFieldsAndTrailingData(t *testing.T) {
+	dir := t.TempDir()
+	typoPath := filepath.Join(dir, "typo.json")
+	if err := os.WriteFile(typoPath, []byte(`{"allowed_hosts":["example.com"],"allowed_port":[8443],"seed_urls":["https://example.com/"]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(typoPath); err == nil {
+		t.Fatal("expected unknown field allowed_port to be rejected")
+	}
+
+	trailingPath := filepath.Join(dir, "trailing.json")
+	if err := os.WriteFile(trailingPath, []byte(`{"allowed_hosts":["example.com"],"seed_urls":["https://example.com/"]}{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(trailingPath); err == nil {
+		t.Fatal("expected trailing JSON data to be rejected")
+	}
+
+	validPath := filepath.Join(dir, "valid.json")
+	if err := os.WriteFile(validPath, []byte(`{"allowed_hosts":["example.com"],"allowed_ports":[443],"seed_urls":["https://example.com/"]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(validPath); err != nil {
+		t.Fatalf("expected valid scope to load: %v", err)
+	}
+}
+
+func TestAllowsHostNormalizesIPv6AndBlocksAdditionalSpecialUseIPs(t *testing.T) {
+	cfg := Config{AllowedHosts: []string{"2001:0db8::1"}}
+	if !cfg.AllowsHost("2001:db8::1") {
+		t.Fatal("expected canonical IPv6 equality match")
+	}
+	for _, rawIP := range []string{"64:ff9b::7f00:1", "100::1", "fec0::1"} {
+		if cfg.AllowsIP(net.ParseIP(rawIP)) {
+			t.Fatalf("expected special-use IP %s to be blocked without explicit CIDR", rawIP)
+		}
 	}
 }

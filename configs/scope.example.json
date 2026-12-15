@@ -6,6 +6,7 @@
     80,
     443
   ],
+  "allowed_cidrs": [],
   "seed_urls": [
     "https://example.com/"
   ]

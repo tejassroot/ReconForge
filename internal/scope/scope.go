@@ -1,8 +1,10 @@
 package scope
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -26,8 +28,14 @@ func Load(path string) (Config, error) {
 	if err != nil {
 		return c, err
 	}
-	if err := json.Unmarshal(b, &c); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&c); err != nil {
 		return c, fmt.Errorf("decode scope: %w", err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return c, fmt.Errorf("decode scope: unexpected trailing JSON data")
 	}
 	return c, nil
 }
@@ -79,9 +87,9 @@ func (c Config) AllowsHost(host string) bool {
 	if host == "" {
 		return false
 	}
-	if net.ParseIP(host) != nil {
+	if ip := net.ParseIP(host); ip != nil {
 		for _, raw := range c.AllowedHosts {
-			if normalizeHost(raw) == host {
+			if allowedIP := net.ParseIP(normalizeHost(raw)); allowedIP != nil && ip.Equal(allowedIP) {
 				return true
 			}
 		}
@@ -137,6 +145,9 @@ func (c Config) ValidateURL(u *url.URL) error {
 		port = 443
 	}
 	if u.Port() != "" {
+		if !isASCIIUint(u.Port()) {
+			return fmt.Errorf("invalid URL port %q", u.Port())
+		}
 		parsed, err := strconv.Atoi(u.Port())
 		if err != nil || parsed < 1 || parsed > 65535 {
 			return fmt.Errorf("invalid URL port %q", u.Port())
@@ -162,8 +173,7 @@ func (c Config) AllowsIP(ip net.IP) bool {
 	if !ip.IsGlobalUnicast() || ip.IsUnspecified() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsPrivate() {
 		return c.inAllowedCIDR(ip)
 	}
-	for _, raw := range specialUseCIDRs {
-		_, block, _ := net.ParseCIDR(raw)
+	for _, block := range specialUseNets {
 		if block.Contains(ip) {
 			return c.inAllowedCIDR(ip)
 		}
@@ -215,8 +225,32 @@ func normalizeHost(host string) string {
 	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 }
 
-var specialUseCIDRs = []string{
-	"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "192.0.2.0/24",
-	"198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4",
-	"192.88.99.0/24", "2001::/23", "2001:db8::/32", "2002::/16", "64:ff9b:1::/48",
+func isASCIIUint(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
+
+var specialUseNets = func() []*net.IPNet {
+	cidrs := []string{
+		"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "192.0.2.0/24",
+		"198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4",
+		"192.88.99.0/24", "100::/64", "2001::/23", "2001:db8::/32",
+		"2002::/16", "64:ff9b::/96", "64:ff9b:1::/48", "fec0::/10",
+	}
+	nets := make([]*net.IPNet, 0, len(cidrs))
+	for _, raw := range cidrs {
+		_, block, err := net.ParseCIDR(raw)
+		if err != nil {
+			panic(fmt.Sprintf("invalid built-in CIDR %q: %v", raw, err))
+		}
+		nets = append(nets, block)
+	}
+	return nets
+}()

@@ -4,16 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/tejassroot/reconforge/internal/scope"
+	"github.com/tejassroot/reconforge/internal/version"
 )
 
 const maxResponseBytes = 2 << 20
@@ -25,6 +27,7 @@ type IPResolver interface {
 
 type Options struct {
 	MaxPages, MaxRequests, MaxQueue, MaxRedirects int
+	DisableRedirects                              bool
 	Delay, Timeout                                time.Duration
 	UserAgent                                     string
 	Resolver                                      IPResolver
@@ -49,9 +52,6 @@ type Result struct {
 	Pages             []Page    `json:"pages"`
 }
 
-var hrefRE = regexp.MustCompile(`(?i)href\s*=\s*["']([^"']+)["']`)
-var titleRE = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
-
 func Run(cfg scope.Config, opt Options) (Result, error) {
 	return RunContext(context.Background(), cfg, opt)
 }
@@ -75,7 +75,9 @@ func RunContext(ctx context.Context, cfg scope.Config, opt Options) (Result, err
 	if opt.MaxQueue < 1 || opt.MaxQueue > 5000 {
 		return Result{}, errors.New("max-queue must be between 1 and 5000")
 	}
-	if opt.MaxRedirects == 0 {
+	if opt.DisableRedirects {
+		opt.MaxRedirects = 0
+	} else if opt.MaxRedirects == 0 {
 		opt.MaxRedirects = 5
 	}
 	if opt.MaxRedirects < 0 || opt.MaxRedirects > 10 {
@@ -91,7 +93,7 @@ func RunContext(ctx context.Context, cfg scope.Config, opt Options) (Result, err
 		return Result{}, errors.New("timeout must be greater than zero and at most 2m")
 	}
 	if opt.UserAgent == "" {
-		opt.UserAgent = "ReconForge/0.1.1 (authorized security testing)"
+		opt.UserAgent = fmt.Sprintf("ReconForge/%s (authorized security testing)", version.Version)
 	}
 	if opt.Resolver == nil {
 		opt.Resolver = net.DefaultResolver
@@ -131,23 +133,30 @@ func RunContext(ctx context.Context, cfg scope.Config, opt Options) (Result, err
 		queue = queue[1:]
 		page, body, finalURL := fetchPage(ctx, client, cfg, raw, opt, &res, &lastRequest)
 		res.Pages = append(res.Pages, page)
-		if page.Status == 0 {
+		if finalURL == nil {
 			continue
 		}
 		res.PagesFetched++
 		res.URLs = append(res.URLs, raw)
-		if finalURL == nil || !strings.Contains(strings.ToLower(page.ContentType), "text/html") {
+		queued[finalURL.String()] = true
+		if !isHTMLContentType(page.ContentType) {
 			continue
 		}
-		if m := titleRE.FindSubmatch(body); len(m) > 1 {
-			res.Pages[len(res.Pages)-1].Title = strings.TrimSpace(string(m[1]))
+		title, baseHref, links := extractHTMLMetadata(body)
+		if title != "" {
+			res.Pages[len(res.Pages)-1].Title = title
 		}
-		for _, m := range hrefRE.FindAllSubmatch(body, -1) {
-			ref := strings.TrimSpace(string(m[1]))
-			if ref == "" || len(ref) > maxURLLength {
+		linkBase := finalURL
+		if baseHref != "" {
+			if parsedBase, err := finalURL.Parse(baseHref); err == nil && (parsedBase.Scheme == "http" || parsedBase.Scheme == "https") {
+				linkBase = parsedBase
+			}
+		}
+		for _, ref := range links {
+			if len(ref) > maxURLLength {
 				continue
 			}
-			next, err := finalURL.Parse(ref)
+			next, err := linkBase.Parse(ref)
 			if err != nil {
 				continue
 			}
@@ -269,7 +278,11 @@ func safeDialContext(cfg scope.Config, resolver IPResolver) func(context.Context
 				last = fmt.Errorf("resolved IP %s is blocked by destination policy", candidate.IP)
 				continue
 			}
-			conn, dialErr := d.DialContext(ctx, network, net.JoinHostPort(candidate.IP.String(), portText))
+			dialHost := candidate.IP.String()
+			if candidate.Zone != "" {
+				dialHost += "%" + candidate.Zone
+			}
+			conn, dialErr := d.DialContext(ctx, network, net.JoinHostPort(dialHost, portText))
 			if dialErr == nil {
 				return conn, nil
 			}
@@ -293,13 +306,242 @@ func canonicalURL(raw string, cfg scope.Config) (string, error) {
 	return canonicalParsedURL(u, cfg)
 }
 func canonicalParsedURL(u *url.URL, cfg scope.Config) (string, error) {
-	if err := cfg.ValidateURL(u); err != nil {
+	if u == nil {
+		return "", errors.New("only absolute HTTP(S) URLs are allowed")
+	}
+	normalized := *u
+	normalized.Scheme = strings.ToLower(normalized.Scheme)
+	normalized.Fragment = ""
+	normalized.RawFragment = ""
+	if normalized.Host != "" {
+		host := strings.ToLower(normalized.Hostname())
+		if strings.Contains(host, ":") {
+			host = "[" + host + "]"
+		}
+		port := normalized.Port()
+		if (normalized.Scheme == "http" && port == "80") || (normalized.Scheme == "https" && port == "443") {
+			port = ""
+		}
+		if port != "" {
+			normalized.Host = host + ":" + port
+		} else {
+			normalized.Host = host
+		}
+	}
+	if normalized.Path == "" && normalized.RawPath == "" {
+		normalized.Path = "/"
+	}
+	if err := cfg.ValidateURL(&normalized); err != nil {
 		return "", err
 	}
-	if len(u.String()) > maxURLLength {
+	s := normalized.String()
+	if len(s) > maxURLLength {
 		return "", errors.New("URL exceeds maximum length")
 	}
-	u.Fragment = ""
-	return u.String(), nil
+	return s, nil
 }
+
 func isRedirect(s int) bool { return s == 301 || s == 302 || s == 303 || s == 307 || s == 308 }
+
+func isHTMLContentType(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(raw)
+	if err != nil {
+		lower := strings.ToLower(raw)
+		return strings.Contains(lower, "text/html") || strings.Contains(lower, "application/xhtml+xml")
+	}
+	return mediaType == "text/html" || mediaType == "application/xhtml+xml"
+}
+
+func extractHTMLMetadata(body []byte) (title string, baseHref string, links []string) {
+	s := string(body)
+	for i := 0; i < len(s); {
+		lt := strings.IndexByte(s[i:], '<')
+		if lt < 0 {
+			break
+		}
+		i += lt
+		if strings.HasPrefix(s[i:], "<!--") {
+			end := strings.Index(s[i+4:], "-->")
+			if end < 0 {
+				break
+			}
+			i += 4 + end + 3
+			continue
+		}
+		if i+1 < len(s) && (s[i+1] == '!' || s[i+1] == '?') {
+			end := strings.IndexByte(s[i+2:], '>')
+			if end < 0 {
+				break
+			}
+			i += 2 + end + 1
+			continue
+		}
+		p := i + 1
+		for p < len(s) && isASCIIWhitespace(s[p]) {
+			p++
+		}
+		if p < len(s) && s[p] == '/' {
+			end := strings.IndexByte(s[p:], '>')
+			if end < 0 {
+				break
+			}
+			i = p + end + 1
+			continue
+		}
+		nameStart := p
+		for p < len(s) && isTagNameChar(s[p]) {
+			p++
+		}
+		if p == nameStart {
+			i++
+			continue
+		}
+		tagName := strings.ToLower(s[nameStart:p])
+		tagEnd := findTagEnd(s, p)
+		if tagEnd < 0 {
+			break
+		}
+		attrs := s[p:tagEnd]
+		selfClosing := tagEnd > p && s[tagEnd-1] == '/'
+		i = tagEnd + 1
+
+		if !selfClosing && (tagName == "script" || tagName == "style" || tagName == "svg") {
+			_, closeEnd := findClosingTag(s[i:], tagName)
+			if closeEnd < 0 {
+				break
+			}
+			i += closeEnd
+			continue
+		}
+		if tagName == "title" && !selfClosing && title == "" {
+			closeStart, closeEnd := findClosingTag(s[i:], "title")
+			if closeStart >= 0 {
+				rawTitle := html.UnescapeString(s[i : i+closeStart])
+				title = strings.Join(strings.Fields(rawTitle), " ")
+				i += closeEnd
+			}
+			continue
+		}
+		if tagName == "base" && baseHref == "" {
+			if val, ok := findHTMLAttr(attrs, "href"); ok {
+				baseHref = val
+			}
+			continue
+		}
+		if tagName == "a" || tagName == "area" {
+			if val, ok := findHTMLAttr(attrs, "href"); ok {
+				links = append(links, val)
+			}
+		}
+	}
+	return title, baseHref, links
+}
+
+func findTagEnd(s string, start int) int {
+	var quote byte
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+			continue
+		}
+		if c == '>' {
+			return i
+		}
+	}
+	return -1
+}
+
+func findClosingTag(s, tagName string) (int, int) {
+	lower := strings.ToLower(s)
+	needle := "</" + tagName
+	offset := 0
+	for offset < len(lower) {
+		idx := strings.Index(lower[offset:], needle)
+		if idx < 0 {
+			return -1, -1
+		}
+		pos := offset + idx
+		after := pos + len(needle)
+		for after < len(lower) && isASCIIWhitespace(lower[after]) {
+			after++
+		}
+		if after < len(lower) && lower[after] == '>' {
+			return pos, after + 1
+		}
+		offset = pos + len(needle)
+	}
+	return -1, -1
+}
+
+func findHTMLAttr(attrs, target string) (string, bool) {
+	for p := 0; p < len(attrs); {
+		for p < len(attrs) && (isASCIIWhitespace(attrs[p]) || attrs[p] == '/') {
+			p++
+		}
+		nameStart := p
+		for p < len(attrs) && !isASCIIWhitespace(attrs[p]) && attrs[p] != '=' && attrs[p] != '/' {
+			p++
+		}
+		if p == nameStart {
+			if p < len(attrs) {
+				p++
+			}
+			continue
+		}
+		name := attrs[nameStart:p]
+		for p < len(attrs) && isASCIIWhitespace(attrs[p]) {
+			p++
+		}
+		if p >= len(attrs) || attrs[p] != '=' {
+			continue
+		}
+		p++
+		for p < len(attrs) && isASCIIWhitespace(attrs[p]) {
+			p++
+		}
+		var val string
+		if p < len(attrs) && (attrs[p] == '"' || attrs[p] == '\'') {
+			q := attrs[p]
+			p++
+			end := strings.IndexByte(attrs[p:], q)
+			if end < 0 {
+				val = attrs[p:]
+				p = len(attrs)
+			} else {
+				val = attrs[p : p+end]
+				p += end + 1
+			}
+		} else {
+			valStart := p
+			for p < len(attrs) && !isASCIIWhitespace(attrs[p]) && attrs[p] != '>' {
+				p++
+			}
+			val = attrs[valStart:p]
+		}
+		if strings.EqualFold(name, target) {
+			cleaned := strings.TrimSpace(html.UnescapeString(val))
+			if cleaned != "" {
+				return cleaned, true
+			}
+		}
+	}
+	return "", false
+}
+
+func isASCIIWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '\f'
+}
+
+func isTagNameChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == ':'
+}

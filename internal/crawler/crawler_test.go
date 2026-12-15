@@ -147,3 +147,120 @@ func TestQueueDeduplicatesURLs(t *testing.T) {
 		t.Fatalf("duplicate URL requested: child=%d attempts=%d", childHits.Load(), res.RequestsAttempted)
 	}
 }
+
+func TestHTMLMetadataExtractionAndEntityUnescaping(t *testing.T) {
+	var hits []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits = append(hits, r.URL.RequestURI())
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if r.URL.Path == "/" {
+			fmt.Fprint(w, `<!doctype html><html><head>
+				<base href="/docs/">
+				<svg><title>Ignored SVG Title</title></svg>
+				<title>Home &amp; Overview
+				</title>
+				<link rel="stylesheet" href="/ignored.css">
+				<script>var bad = '<a href="/from-script">x</a>';</script>
+				<!-- <a href="/from-comment">comment</a> -->
+			</head><body>
+				<a data-href="/ignored-attr" href=guide?a=1&amp;b=2>Guide</a>
+				<area href=/docs/unquoted/>
+			</body></html>`)
+		}
+	}))
+	defer server.Close()
+
+	cfg := testScope(t, server.URL, mustPort(t, server.URL))
+	res, err := Run(cfg, Options{MaxPages: 10, MaxRequests: 10, Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Pages) == 0 || res.Pages[0].Title != "Home & Overview" {
+		t.Fatalf("unexpected extracted title: %+v", res.Pages)
+	}
+	if res.PagesFetched != 3 {
+		t.Fatalf("expected 3 fetched pages (/ + 2 links), got %d (%v)", res.PagesFetched, hits)
+	}
+	want := map[string]bool{"/": true, "/docs/guide?a=1&b=2": true, "/docs/unquoted/": true}
+	for _, got := range hits {
+		if !want[got] {
+			t.Fatalf("unexpected link crawled: %s (all: %v)", got, hits)
+		}
+	}
+}
+
+func TestCanonicalURLDeduplicatesHostCaseDefaultPortAndRoot(t *testing.T) {
+	cfg := scope.Config{
+		AllowedHosts: []string{"example.com"},
+		SeedURLs:     []string{"https://example.com"},
+	}
+	a, err := canonicalURL("https://example.com", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := canonicalURL("HTTPS://Example.COM:443/#top", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a != "https://example.com/" || a != b {
+		t.Fatalf("canonical mismatch: a=%q b=%q", a, b)
+	}
+}
+
+func TestRedirectDeduplicationAndBlockedRedirectCount(t *testing.T) {
+	var targetHits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		switch r.URL.Path {
+		case "/":
+			http.Redirect(w, r, "/target", http.StatusFound)
+		case "/target":
+			targetHits.Add(1)
+			fmt.Fprint(w, `<a href="/target">self</a>`)
+		}
+	}))
+	defer server.Close()
+
+	cfg := testScope(t, server.URL+"/", mustPort(t, server.URL))
+	res, err := Run(cfg, Options{MaxPages: 5, MaxRequests: 5, Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if targetHits.Load() != 1 || res.PagesFetched != 1 || res.RequestsAttempted != 2 {
+		t.Fatalf("unexpected redirect deduplication counts: target=%d fetched=%d attempts=%d", targetHits.Load(), res.PagesFetched, res.RequestsAttempted)
+	}
+
+	offScope := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://outside.invalid/", http.StatusFound)
+	}))
+	defer offScope.Close()
+	blockedCfg := testScope(t, offScope.URL+"/", mustPort(t, offScope.URL))
+	blockedRes, err := Run(blockedCfg, Options{MaxPages: 5, MaxRequests: 5, Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if blockedRes.PagesFetched != 0 || len(blockedRes.URLs) != 0 {
+		t.Fatalf("blocked redirect should not count as fetched page: %+v", blockedRes)
+	}
+}
+
+func TestDisableRedirectsOption(t *testing.T) {
+	var targetHits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			http.Redirect(w, r, "/target", http.StatusFound)
+			return
+		}
+		targetHits.Add(1)
+	}))
+	defer server.Close()
+
+	cfg := testScope(t, server.URL+"/", mustPort(t, server.URL))
+	res, err := Run(cfg, Options{MaxPages: 5, MaxRequests: 5, DisableRedirects: true, Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if targetHits.Load() != 0 || res.RequestsAttempted != 1 || res.PagesFetched != 0 {
+		t.Fatalf("expected redirect not to be followed: hits=%d attempts=%d fetched=%d", targetHits.Load(), res.RequestsAttempted, res.PagesFetched)
+	}
+}
