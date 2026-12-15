@@ -1,4 +1,5 @@
-reports/*
-!reports/.gitkeep
+/bin/
+/reports/*
+!/reports/.gitkeep
 *.log
 .env

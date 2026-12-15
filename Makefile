@@ -4,7 +4,12 @@ build:
 test:
 	go test ./...
 
+security-check:
+	gofmt -w .
+	go vet ./...
+	go test -race ./...
+
 run-dashboard:
 	go run ./cmd/reconforge serve
 
-.PHONY: build test run-dashboard
+.PHONY: build test security-check run-dashboard
