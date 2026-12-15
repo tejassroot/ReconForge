@@ -1,0 +1,8 @@
+{
+  "allowed_hosts": [
+    "example.com"
+  ],
+  "seed_urls": [
+    "https://example.com/"
+  ]
+}
